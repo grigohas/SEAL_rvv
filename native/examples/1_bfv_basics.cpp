@@ -2,12 +2,15 @@
 // Licensed under the MIT license.
 
 #include "examples.h"
+#include <chrono>
 
 using namespace std;
 using namespace seal;
 
 void example_bfv_basics()
 {
+    const auto bfv_example_start = std::chrono::steady_clock::now();
+
     print_example_banner("Example: BFV Basics");
 
     /*
@@ -432,4 +435,11 @@ void example_bfv_basics()
     /*
     This information is helpful to fix invalid encryption parameters.
     */
+
+    const auto bfv_example_end = std::chrono::steady_clock::now();
+    const auto bfv_example_duration =
+        std::chrono::duration_cast<std::chrono::microseconds>(bfv_example_end - bfv_example_start);
+
+    cout << "Total BFV example execution time: "
+         << bfv_example_duration.count() / 1000.0 << " ms" << endl;
 }
