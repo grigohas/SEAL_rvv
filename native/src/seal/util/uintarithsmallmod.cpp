@@ -111,57 +111,33 @@ namespace seal
         }
         #if defined(__riscv_v_intrinsic)
           
-            void vector_dot_product_mod_batch(const uint64_t** temps, const uint64_t* base_row,size_t count, size_t ibase_size, const Modulus* mod,uint64_t* results_out) {
-    
-              uint64_t* acc_lo = new uint64_t[count]();
-              uint64_t* acc_hi = new uint64_t[count]();
-              
-              size_t i = 0;
-              while (i < count) {
-                  size_t vl = __riscv_vsetvl_e64m4(count - i);
-                  
-                  // Vector accumulators
+            void vector_dot_product_mod_batch(const uint64_t* temp, const uint64_t* base_row, size_t count, size_t ibase_size, const Modulus* mod, uint64_t* results_out) {
+              // temp is a contiguous count x ibase_size array (row major)
+              constexpr size_t max_batch = 64;
+              uint64_t acc_lo[max_batch], acc_hi[max_batch];
+              const ptrdiff_t stride = static_cast<ptrdiff_t>(ibase_size * sizeof(uint64_t));
+
+              for (size_t i = 0; i < count;) {
+                  size_t vl = __riscv_vsetvl_e64m4(count - i < max_batch ? count - i : max_batch);
                   vuint64m4_t vacc_lo = __riscv_vmv_v_x_u64m4(0, vl);
                   vuint64m4_t vacc_hi = __riscv_vmv_v_x_u64m4(0, vl);
-                  
+
                   for (size_t k = 0; k < ibase_size; k++) {
-                      vuint64m4_t vbase = __riscv_vmv_v_x_u64m4(base_row[k], vl);
-                      
-                      // Use dynamic allocation instead of VLA
-                      uint64_t* temp_vals = new uint64_t[vl];
-                      
-                      for (size_t j = 0; j < vl; j++) {
-                          temp_vals[j] = temps[i + j][k];
-                      }
-                      vuint64m4_t vtemp = __riscv_vle64_v_u64m4(temp_vals, vl);
-                      delete[] temp_vals;
-                      
-                      // Multiply
-                      vuint64m4_t vlo = __riscv_vmul_vv_u64m4(vtemp, vbase, vl);
-                      vuint64m4_t vhi = __riscv_vmulhu_vv_u64m4(vtemp, vbase, vl);
-                      
-                      // Add with carry detection
-                      vuint64m4_t old_lo = vacc_lo;
+                      vuint64m4_t vtemp = __riscv_vlse64_v_u64m4(temp + i * ibase_size + k, stride, vl);
+                      vuint64m4_t vlo = __riscv_vmul_vx_u64m4(vtemp, base_row[k], vl);
+                      vuint64m4_t vhi = __riscv_vmulhu_vx_u64m4(vtemp, base_row[k], vl);
                       vacc_lo = __riscv_vadd_vv_u64m4(vacc_lo, vlo, vl);
-                      
-                      // Correct carry detection and addition
-                      vbool16_t carry = __riscv_vmsltu_vv_u64m4_b16(vacc_lo, old_lo, vl);
-                      vacc_hi = __riscv_vadd_vv_u64m4(vacc_hi, vhi, vl);
-                      vacc_hi = __riscv_vadd_vx_u64m4_m(carry, vacc_hi, 1, vl);  // Fixed parameter order
+                      vbool16_t carry = __riscv_vmsltu_vv_u64m4_b16(vacc_lo, vlo, vl);
+                      vacc_hi = __riscv_vadc_vvm_u64m4(vacc_hi, vhi, carry, vl);
                   }
-                  
-                  // Store results
-                  __riscv_vse64_v_u64m4(&acc_lo[i], vacc_lo, vl);
-                  __riscv_vse64_v_u64m4(&acc_hi[i], vacc_hi, vl);
-                  
+
+                  __riscv_vse64_v_u64m4(acc_lo, vacc_lo, vl);
+                  __riscv_vse64_v_u64m4(acc_hi, vacc_hi, vl);
+                  barrett_reduce_128_batch(acc_lo, acc_hi, vl, *mod, results_out + i);
                   i += vl;
               }
-              
-              barrett_reduce_128_batch(acc_lo, acc_hi, count, *mod, results_out);
-              delete[] acc_lo;
-              delete[] acc_hi;
           }
-         
+
         #endif
 
         uint64_t dot_product_mod(

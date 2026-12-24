@@ -17,6 +17,7 @@
 #ifdef __riscv_vector
 #include <riscv_vector.h>
 #endif
+#include "seal/util/timing.h"
 
 using namespace std;
 
@@ -364,15 +365,20 @@ namespace seal
                 };
                 
                 // Compute root powers using unified function
+                {
+                SEAL_PROFILE(g_ntt_init.rvv);
                 compute_powers_vectorized(power, root_powers_.get(), false);
-                
+                }
             #else
+            {
+            SEAL_PROFILE(g_ntt_init.scalar);
             
             // Original scalar fallback
             for (size_t i = 1; i < coeff_count_; i++)
             {
                 root_powers_[reverse_bits(i, coeff_count_power_)].set(power, modulus_);
                 power = multiply_uint_mod(power, root, modulus_);
+            }
             }
             
             #endif
@@ -386,14 +392,20 @@ namespace seal
             
             #if defined(__riscv_v_intrinsic)
                 // Reuse the same function and buffers for inverse powers
+                {
+                SEAL_PROFILE(g_ntt_init.rvv);
                 compute_powers_vectorized(power, inv_root_powers_.get(), true);
+                }
             #else
+            {
+            SEAL_PROFILE(g_ntt_init.scalar);
             
             // Original scalar fallback for inverse
             for (size_t i = 1; i < coeff_count_; i++)
             {
                 inv_root_powers_[reverse_bits(i - 1, coeff_count_power_) + 1].set(power, modulus_);
                 power = multiply_uint_mod(power, root, modulus_);
+            }
             }
             
             #endif
@@ -513,9 +525,13 @@ namespace seal
 
             intel::seal_ext::compute_forward_ntt(operand, N, p, root, 4, 4);
 #else
+            // Measures the lazy transform kernel only; final reductions in
+            // ntt_negacyclic_harvey() are intentionally outside this region.
             #if defined(__riscv_v_intrinsic)
+                SEAL_PROFILE(g_ntt_fwd.rvv);
                 tables.ntt_handler().transform_to_rev_rvv(operand.ptr(), tables.coeff_count_power(), tables.get_from_root_powers());
             #else 
+                SEAL_PROFILE(g_ntt_fwd.scalar);
                 tables.ntt_handler().transform_to_rev(operand.ptr(), tables.coeff_count_power(), tables.get_from_root_powers());
             #endif
 #endif
@@ -561,9 +577,13 @@ namespace seal
             intel::seal_ext::compute_inverse_ntt(operand, N, p, root, 2, 2);
 #else
             MultiplyUIntModOperand inv_degree_modulo = tables.inv_degree_modulo();
+            // Measures the lazy inverse-transform kernel only; final
+            // reductions in inverse_ntt_negacyclic_harvey() are outside it.
             #if defined(__riscv_v_intrinsic)
+                SEAL_PROFILE(g_ntt_inv.rvv);
                 tables.ntt_handler().transform_from_rev_rvv(operand.ptr(), tables.coeff_count_power(), tables.get_from_inv_root_powers(), &inv_degree_modulo);
             #else
+                SEAL_PROFILE(g_ntt_inv.scalar);
                 tables.ntt_handler().transform_from_rev(operand.ptr(), tables.coeff_count_power(), tables.get_from_inv_root_powers(), &inv_degree_modulo);
             #endif
 #endif

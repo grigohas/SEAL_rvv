@@ -105,198 +105,167 @@ namespace seal
             */
             #if defined(__riscv_v_intrinsic)
 
-            void transform_to_rev_rvv( ValueType *values, int log_n, const RootType *roots, const ScalarType *scalar = nullptr) const
+            // Stages with a gap below this put many butterfly groups into each vector
+            static constexpr std::size_t rvv_short_gap = 8;
+
+            void transform_to_rev_rvv(
+                ValueType *values, int log_n, const RootType *roots, const ScalarType *scalar = nullptr) const
             {
-                // constant transform size
                 size_t n = size_t(1) << log_n;
-                // registers to hold temporary values
-                RootType r;
-                ValueType u;
-                ValueType v;
-                // pointers for faster indexing
-                ValueType *x = nullptr;
-                ValueType *y = nullptr;
-                // variables for indexing
                 std::size_t gap = n >> 1;
                 std::size_t m = 1;
+                // With a scalar, the last stage is done separately below
+                const std::size_t m_end = scalar != nullptr ? n >> 1 : n;
 
-                
-                for (; m < (n >> 1); m <<= 1)
-                    {
-                        std::size_t offset = 0;
-                        for (size_t i = 0; i < m; i++) {
-                            r = *++roots;
-                            x = values + offset;
-                            y = x + gap;
-                    
-                            size_t processed = 0;
-                            
-                            while (processed < gap) {
-                                
-                                size_t vl = __riscv_vsetvl_e64m4(gap - processed);
-                                vuint64m4_t vx = __riscv_vle64_v_u64m4(x + processed, vl);
-                                vuint64m4_t vy = __riscv_vle64_v_u64m4(y + processed, vl);
-                                // Guard vector (reduce vx elements >= 2*modulus)
-                                vuint64m4_t vu = arithmetic_.guard_vector_rvv(vx, vl);        
-                                // Multiply vy by root quotient modulo root operand
-                                vuint64m4_t vv = arithmetic_.mul_vector_rvv(vy, r.quotient, r.operand, vl);             
-                                // Add vu + vmul → vx
-                                vuint64m4_t vadd = arithmetic_.add_vector_rvv(vu, vv, vl);
-                                // Subtract vu - vmul modulo root operand → vy
-                                vuint64m4_t vsub = arithmetic_.sub_vector_rvv(vu, vv, vl);
-                                // Store results
-                                __riscv_vse64_v_u64m4(x + processed, vadd, vl);
-                                __riscv_vse64_v_u64m4(y + processed, vsub, vl);
-                                                                
-                                processed += vl;
-                            }
-                    
-                            offset += gap << 1;
-                        }
-                        gap >>= 1;
-                    }
-                 if (scalar != nullptr)
+                for (; m < m_end; m <<= 1, gap >>= 1)
                 {
-                    RootType scaled_r;
-                    for (std::size_t i = 0; i < m; i++)
+                    const RootType *stage_roots = roots + 1;
+                    roots += m;
+
+                    if (gap < rvv_short_gap)
                     {
-                        r = *++roots;
-                        scaled_r = arithmetic_.mul_root_scalar(r, *scalar);
-                        u = arithmetic_.mul_scalar(arithmetic_.guard(values[0]), *scalar);
-                        v = arithmetic_.mul_root(values[1], scaled_r);
-                        values[0] = arithmetic_.add(u, v);
-                        values[1] = arithmetic_.sub(u, v);
-                        values += 2;
+                        const ptrdiff_t stride = static_cast<ptrdiff_t>(2 * gap * sizeof(ValueType));
+                        for (std::size_t i = 0; i < m;)
+                        {
+                            size_t vl = __riscv_vsetvl_e64m4(m - i);
+                            vuint64m4_t vop = __riscv_vlse64_v_u64m4(&stage_roots[i].operand, sizeof(RootType), vl);
+                            vuint64m4_t vquot = __riscv_vlse64_v_u64m4(&stage_roots[i].quotient, sizeof(RootType), vl);
+                            for (std::size_t j = 0; j < gap; j++)
+                            {
+                                ValueType *x = values + 2 * gap * i + j;
+                                ValueType *y = x + gap;
+                                vuint64m4_t vu = arithmetic_.guard_vector_rvv(__riscv_vlse64_v_u64m4(x, stride, vl), vl);
+                                vuint64m4_t vv = arithmetic_.mul_vector_rvv(
+                                    __riscv_vlse64_v_u64m4(y, stride, vl), vquot, vop, vl);
+                                __riscv_vsse64_v_u64m4(x, stride, arithmetic_.add_vector_rvv(vu, vv, vl), vl);
+                                __riscv_vsse64_v_u64m4(y, stride, arithmetic_.sub_vector_rvv(vu, vv, vl), vl);
+                            }
+                            i += vl;
+                        }
+                    }
+                    else
+                    {
+                        for (std::size_t i = 0; i < m; i++)
+                        {
+                            const RootType r = stage_roots[i];
+                            ValueType *x = values + 2 * gap * i;
+                            ValueType *y = x + gap;
+                            for (std::size_t done = 0; done < gap;)
+                            {
+                                size_t vl = __riscv_vsetvl_e64m4(gap - done);
+                                vuint64m4_t vu =
+                                    arithmetic_.guard_vector_rvv(__riscv_vle64_v_u64m4(x + done, vl), vl);
+                                vuint64m4_t vv = arithmetic_.mul_vector_rvv(
+                                    __riscv_vle64_v_u64m4(y + done, vl), r.quotient, r.operand, vl);
+                                __riscv_vse64_v_u64m4(x + done, arithmetic_.add_vector_rvv(vu, vv, vl), vl);
+                                __riscv_vse64_v_u64m4(y + done, arithmetic_.sub_vector_rvv(vu, vv, vl), vl);
+                                done += vl;
+                            }
+                        }
                     }
                 }
-                else
+
+                if (scalar != nullptr)
                 {
                     for (std::size_t i = 0; i < m; i++)
                     {
-                        r = *++roots;
-                        u = arithmetic_.guard(values[0]);
-                        v = arithmetic_.mul_root(values[1], r);
+                        RootType r = *++roots;
+                        RootType scaled_r = arithmetic_.mul_root_scalar(r, *scalar);
+                        ValueType u = arithmetic_.mul_scalar(arithmetic_.guard(values[0]), *scalar);
+                        ValueType v = arithmetic_.mul_root(values[1], scaled_r);
                         values[0] = arithmetic_.add(u, v);
                         values[1] = arithmetic_.sub(u, v);
                         values += 2;
                     }
                 }
             }
-              void transform_from_rev_rvv( ValueType *values, int log_n, const RootType *roots, const ScalarType *scalar = nullptr) const{
-                    // constant transform size
-                    size_t n = size_t(1) << log_n;
-                // registers to hold temporary values
-                    RootType r;
-                    ValueType u;
-                    ValueType v;
-                    // pointers for faster indexing
-                    ValueType *x = nullptr;
-                    ValueType *y = nullptr;
-                    // variables for indexing
-                    std::size_t gap = 1;
-                    std::size_t m = n >> 1;
-                  
-                   
-                    for (; m > 1; m >>= 1)
+
+            void transform_from_rev_rvv(
+                ValueType *values, int log_n, const RootType *roots, const ScalarType *scalar = nullptr) const
+            {
+                size_t n = size_t(1) << log_n;
+                std::size_t gap = 1;
+                std::size_t m = n >> 1;
+
+                for (; m > 1; m >>= 1, gap <<= 1)
+                {
+                    const RootType *stage_roots = roots + 1;
+                    roots += m;
+
+                    if (gap < rvv_short_gap)
                     {
-                        std::size_t offset = 0;
-                        for (std::size_t i = 0; i < m; i++)
+                        const ptrdiff_t stride = static_cast<ptrdiff_t>(2 * gap * sizeof(ValueType));
+                        for (std::size_t i = 0; i < m;)
                         {
-                            r = *++roots;
-                            x = values + offset;
-                            y = x + gap;
-
-                            std::size_t processed = 0;
-                            
-                            while (processed < gap){
-                                size_t vl = __riscv_vsetvl_e64m4(gap - processed);
-                                vuint64m4_t vx = __riscv_vle64_v_u64m4(x + processed, vl);
-                                vuint64m4_t vy = __riscv_vle64_v_u64m4(y + processed, vl);
-                                vuint64m4_t vadd = arithmetic_.add_vector_rvv(vx, vy, vl);
-                                vadd = arithmetic_.guard_vector_rvv(vadd, vl);
-                                vuint64m4_t vsub = arithmetic_.sub_vector_rvv(vx, vy, vl);
-                                vuint64m4_t vmul = arithmetic_.mul_vector_rvv(vsub, r.quotient, r.operand, vl);
-                                __riscv_vse64_v_u64m4(x + processed, vadd, vl);
-                                __riscv_vse64_v_u64m4(y + processed, vmul, vl);
-                                processed += vl;
-                            }
-                            offset += gap << 1;
-                            }
-
-                        gap <<= 1;
-                        }
-
-                    if (scalar != nullptr)
-                    {
-                        r = *++roots;
-                        RootType scaled_r = arithmetic_.mul_root_scalar(r, *scalar);
-                        x = values;
-                        y = x + gap;
-                        if (gap < 4)
-                        {
+                            size_t vl = __riscv_vsetvl_e64m4(m - i);
+                            vuint64m4_t vop = __riscv_vlse64_v_u64m4(&stage_roots[i].operand, sizeof(RootType), vl);
+                            vuint64m4_t vquot = __riscv_vlse64_v_u64m4(&stage_roots[i].quotient, sizeof(RootType), vl);
                             for (std::size_t j = 0; j < gap; j++)
                             {
-                                u = arithmetic_.guard(*x);
-                                v = *y;
-                                *x++ = arithmetic_.mul_scalar(arithmetic_.guard(arithmetic_.add(u, v)), *scalar);
-                                *y++ = arithmetic_.mul_root(arithmetic_.sub(u, v), scaled_r);
+                                ValueType *x = values + 2 * gap * i + j;
+                                ValueType *y = x + gap;
+                                vuint64m4_t vx = __riscv_vlse64_v_u64m4(x, stride, vl);
+                                vuint64m4_t vy = __riscv_vlse64_v_u64m4(y, stride, vl);
+                                vuint64m4_t vadd =
+                                    arithmetic_.guard_vector_rvv(arithmetic_.add_vector_rvv(vx, vy, vl), vl);
+                                vuint64m4_t vmul = arithmetic_.mul_vector_rvv(
+                                    arithmetic_.sub_vector_rvv(vx, vy, vl), vquot, vop, vl);
+                                __riscv_vsse64_v_u64m4(x, stride, vadd, vl);
+                                __riscv_vsse64_v_u64m4(y, stride, vmul, vl);
                             }
+                            i += vl;
                         }
-                        else
-                        {
-                            for (std::size_t j = 0; j < gap; j += 4)
-                            {
-                                u = arithmetic_.guard(*x);
-                                v = *y;
-                                *x++ = arithmetic_.mul_scalar(arithmetic_.guard(arithmetic_.add(u, v)), *scalar);
-                                *y++ = arithmetic_.mul_root(arithmetic_.sub(u, v), scaled_r);
-    
-                                u = arithmetic_.guard(*x);
-                                v = *y;
-                                *x++ = arithmetic_.mul_scalar(arithmetic_.guard(arithmetic_.add(u, v)), *scalar);
-                                *y++ = arithmetic_.mul_root(arithmetic_.sub(u, v), scaled_r);
-    
-                                u = arithmetic_.guard(*x);
-                                v = *y;
-                                *x++ = arithmetic_.mul_scalar(arithmetic_.guard(arithmetic_.add(u, v)), *scalar);
-                                *y++ = arithmetic_.mul_root(arithmetic_.sub(u, v), scaled_r);
-    
-                                u = arithmetic_.guard(*x);
-                                v = *y;
-                                *x++ = arithmetic_.mul_scalar(arithmetic_.guard(arithmetic_.add(u, v)), *scalar);
-                                *y++ = arithmetic_.mul_root(arithmetic_.sub(u, v), scaled_r);
-                                }
-                            }
-                        }
+                    }
                     else
                     {
-                            r = *++roots;
-                            x = values;
-                            y = x + gap;
-                        
-                            size_t processed = 0;
-                            
-                            while (processed < gap)
+                        for (std::size_t i = 0; i < m; i++)
+                        {
+                            const RootType r = stage_roots[i];
+                            ValueType *x = values + 2 * gap * i;
+                            ValueType *y = x + gap;
+                            for (std::size_t done = 0; done < gap;)
                             {
-                                size_t vl = __riscv_vsetvl_e64m4(gap - processed);
-                                vuint64m4_t vx = __riscv_vle64_v_u64m4(x + processed, vl);
-                                vuint64m4_t vy = __riscv_vle64_v_u64m4(y + processed, vl);
-                                // u + v
-                                vuint64m4_t vadd = arithmetic_.add_vector_rvv(vx, vy, vl);
-                                // Guard the addition result
-                                vuint64m4_t vguard_add = arithmetic_.guard_vector_rvv(vadd, vl);
-                                // u - v
-                                vuint64m4_t vsub = arithmetic_.sub_vector_rvv(vx, vy, vl);
-                                // Multiply by root
-                                vuint64m4_t vmul_y = arithmetic_.mul_vector_rvv(vsub, r.quotient, r.operand, vl);
-                                // Store back
-                                __riscv_vse64_v_u64m4(x + processed, vguard_add, vl);
-                                __riscv_vse64_v_u64m4(y + processed, vmul_y, vl);
-                            
-                                processed += vl;
+                                size_t vl = __riscv_vsetvl_e64m4(gap - done);
+                                vuint64m4_t vx = __riscv_vle64_v_u64m4(x + done, vl);
+                                vuint64m4_t vy = __riscv_vle64_v_u64m4(y + done, vl);
+                                vuint64m4_t vadd =
+                                    arithmetic_.guard_vector_rvv(arithmetic_.add_vector_rvv(vx, vy, vl), vl);
+                                vuint64m4_t vmul = arithmetic_.mul_vector_rvv(
+                                    arithmetic_.sub_vector_rvv(vx, vy, vl), r.quotient, r.operand, vl);
+                                __riscv_vse64_v_u64m4(x + done, vadd, vl);
+                                __riscv_vse64_v_u64m4(y + done, vmul, vl);
+                                done += vl;
                             }
                         }
                     }
+                }
+
+                // Last stage: a single group, optionally multiplied by the scalar (1/n)
+                RootType r = *++roots;
+                RootType last_r = scalar != nullptr ? arithmetic_.mul_root_scalar(r, *scalar) : r;
+                ValueType *x = values;
+                ValueType *y = x + gap;
+                for (std::size_t done = 0; done < gap;)
+                {
+                    size_t vl = __riscv_vsetvl_e64m4(gap - done);
+                    vuint64m4_t vx = __riscv_vle64_v_u64m4(x + done, vl);
+                    vuint64m4_t vy = __riscv_vle64_v_u64m4(y + done, vl);
+                    if (scalar != nullptr)
+                    {
+                        vx = arithmetic_.guard_vector_rvv(vx, vl);
+                    }
+                    vuint64m4_t vadd = arithmetic_.guard_vector_rvv(arithmetic_.add_vector_rvv(vx, vy, vl), vl);
+                    if (scalar != nullptr)
+                    {
+                        vadd = arithmetic_.mul_vector_rvv(vadd, scalar->quotient, scalar->operand, vl);
+                    }
+                    vuint64m4_t vmul = arithmetic_.mul_vector_rvv(
+                        arithmetic_.sub_vector_rvv(vx, vy, vl), last_r.quotient, last_r.operand, vl);
+                    __riscv_vse64_v_u64m4(x + done, vadd, vl);
+                    __riscv_vse64_v_u64m4(y + done, vmul, vl);
+                    done += vl;
+                }
+            }
             #endif
 
             void transform_to_rev(

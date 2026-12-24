@@ -11,6 +11,7 @@
 #ifdef SEAL_USE_INTEL_HEXL
 #include "hexl/hexl.hpp"
 #endif
+#include "seal/util/timing.h"
 
 using namespace std;
 
@@ -274,6 +275,7 @@ namespace seal
             intel::hexl::EltwiseFMAMod(&result[0], &poly[0], scalar.operand, nullptr, coeff_count, modulus.value(), 8);
 #else
             #if defined(__riscv_v_intrinsic)
+                 SEAL_PROFILE(g_scalar_mul.rvv);
                  size_t processed=0;
                  while (processed < coeff_count) {
                     size_t vl = __riscv_vsetvl_e64m4(coeff_count - processed);
@@ -283,6 +285,7 @@ namespace seal
                     processed += vl;
                 }
             #else
+            SEAL_PROFILE(g_scalar_mul.scalar);
             SEAL_ITERATE(iter(poly, result), coeff_count, [&](auto I) {
                 const uint64_t x = get<0>(I);
                 get<1>(I) = multiply_uint_mod(x, scalar, modulus);
@@ -324,7 +327,8 @@ namespace seal
             const uint64_t const_ratio_0 = modulus.const_ratio()[0];
             const uint64_t const_ratio_1 = modulus.const_ratio()[1];
             
-            #if defined(__riscv_v_intrinsic)  
+            #if defined(__riscv_v_intrinsic) 
+            SEAL_PROFILE(g_dyadic.rvv); 
             size_t processed = 0;
             while (processed < coeff_count) {
                 size_t vl = __riscv_vsetvl_e64m4(coeff_count - processed);
@@ -336,6 +340,7 @@ namespace seal
                 processed += vl;
             }
             #else
+            SEAL_PROFILE(g_dyadic.scalar);
             SEAL_ITERATE(iter(operand1, operand2, result), coeff_count, [&](auto I) {
                 // Reduces z using base 2^64 Barrett reduction
                 unsigned long long z[2], tmp1, tmp2[2], tmp3, carry;

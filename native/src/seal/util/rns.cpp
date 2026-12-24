@@ -8,6 +8,7 @@
 #include "seal/util/uintarithmod.h"
 #include "seal/util/uintarithsmallmod.h"
 #include <algorithm>
+#include "seal/util/timing.h"
 
 using namespace std;
 
@@ -454,19 +455,19 @@ namespace seal
                     }
                 });
                 
+            // Profile only the dot-product conversion stage. This region also
+            // excludes
+            // the earlier input preparation and temporary-array construction.
             #if defined(__riscv_v_intrinsic)
+              SEAL_PROFILE(g_baseconv.rvv);
               for (size_t i = 0; i < obase_size; i++) {
                   const uint64_t* base_row = base_change_matrix_[i].get();
                   const Modulus& mod = obase_.base()[i];
-                  // Prepare array of temp pointers
-                  const uint64_t* temp_ptrs[count];
-                  for (size_t j = 0; j < count; j++) {
-                      temp_ptrs[j] = temp[j];
-                  }
                   // BEST: Write directly to out[i] - no extra allocation needed
-                  vector_dot_product_mod_batch(temp_ptrs, base_row, count, ibase_size, &mod, out[i]);
+                  vector_dot_product_mod_batch(temp[0], base_row, count, ibase_size, &mod, out[i]);
             }
             #else
+            SEAL_PROFILE(g_baseconv.scalar);
             SEAL_ITERATE(iter(out, base_change_matrix_, obase_.base()), obase_size, [&](auto I) {
             SEAL_ITERATE(iter(get<0>(I), temp), count, [&](auto J) {
                 // Compute the base conversion sum modulo obase element
